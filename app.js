@@ -56,6 +56,7 @@ let userName = 'User' + Math.floor(Math.random() * 1000);
 let chatRoomId = null;
 let chatUsers = {};
 let typingTimeout;
+let lobbyHeartbeat;
 
 // Sticker Data: animated stickers from Google's Noto Animated Emoji CDN
 // (no API key needed). Each entry is the emoji's Unicode code point.
@@ -134,6 +135,7 @@ async function findOrCreateChat() {
             myInviteRef.off();
             myInviteRef.remove();
             lobbyRef.off();
+            clearInterval(lobbyHeartbeat);
             myLobbyRef.onDisconnect().cancel();
             myLobbyRef.remove();
             await startChat();
@@ -153,6 +155,11 @@ async function findOrCreateChat() {
     }
     myLobbyRef.onDisconnect().remove();
 
+    // Keep our timestamp fresh while waiting so others know we are still here.
+    lobbyHeartbeat = setInterval(() => {
+        myLobbyRef.child('timestamp').set(firebase.database.ServerValue.TIMESTAMP);
+    }, 30000);
+
     // Listen for lobby changes to find partners.
     lobbyRef.on('value', async (snapshot) => {
         if (chatRoomId) {
@@ -164,7 +171,7 @@ async function findOrCreateChat() {
 
         // Ignore ghost entries (users who closed the tab without being removed)
         // and malformed records.
-        const MAX_LOBBY_AGE_MS = 5 * 60 * 1000;
+        const MAX_LOBBY_AGE_MS = 90 * 1000; // heartbeat refreshes every 30s
         const now = Date.now();
         const potentialPartners = Object.entries(lobbyUsers).filter(([id, data]) =>
             id !== userId &&
@@ -193,7 +200,10 @@ async function findOrCreateChat() {
             // Enter the chat yourself.
             chatRoomId = newChatRoomId;
             myInviteRef.off();
+            myInviteRef.remove();
+            clearInterval(lobbyHeartbeat);
             myLobbyRef.onDisconnect().cancel();
+            myLobbyRef.remove(); // FIX: creator used to stay in the lobby forever as a ghost
             await startChat();
         }
     });
