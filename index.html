@@ -32,13 +32,15 @@
                 <button class="interest-btn">Government Systems</button>
                 <button class="interest-btn">Random</button>
             </div>
-            <button id="find-chat-btn" class="material-btn">
+            <label class="age-gate"><input type="checkbox" id="age-check"> <span>I am 18 or older. I will chat respectfully: no links, no images, no abuse.</span></label>
+            <button id="find-chat-btn" class="material-btn" disabled>
                 <span>Find Chat</span>
                 <i class="material-icons">search</i>
             </button>
             <div id="loading-indicator" class="hidden">
                 <div class="spinner"></div>
                 <p>Waiting for other users...</p>
+                <button id="cancel-search-btn" class="text-btn" type="button">Cancel</button>
             </div>
         </div>
     </div>
@@ -52,9 +54,14 @@
                     <!-- User presence indicators will be added here by JS -->
                 </div>
             </div>
+            <div class="header-actions">
+            <button id="report-btn" class="icon-btn" aria-label="Report chat" title="Report this chat">
+                <i class="material-icons">flag</i>
+            </button>
             <button id="leave-chat-btn" class="icon-btn" aria-label="Leave Chat">
                 <i class="material-icons">exit_to_app</i>
             </button>
+            </div>
         </header>
 
         <main id="chat-messages"></main>
@@ -68,7 +75,7 @@
             <div id="typing-indicator"></div>
             <div class="message-composer">
                 <!-- Sticker Button -->
-                <button id="sticker-btn" class="icon-btn" aria-label="Open Stickers">
+                <button id="sticker-btn" class="icon-btn" aria-label="Open emoji">
                     <i class="material-icons">sentiment_satisfied_alt</i>
                 </button>
                 <input type="text" id="message-input" placeholder="Type a message..." autocomplete="off" maxlength="500">
@@ -80,14 +87,11 @@
     </div>
 
     <!-- Firebase Scripts -->
-    <script src="https://www.gstatic.com/firebasejs/8.6.1/firebase-app.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/8.6.1/firebase-database.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
     <script src="app.js"></script>
 
-    <!-- Developer Credit Footer -->
-    <footer class="page-footer">
-        Developed by Mehedi Ackerman
-    </footer>
 
 </body>
 </html>
