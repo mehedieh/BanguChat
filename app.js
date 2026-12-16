@@ -15,8 +15,22 @@ const firebaseConfig = {
 };
 
 // Initialize Firebase
+// If your Realtime Database is NOT in us-central1, uncomment and paste the exact URL
+// from Firebase Console > Build > Realtime Database (top of the Data tab):
+// firebaseConfig.databaseURL = "https://YOUR-DB-NAME.REGION.firebasedatabase.app";
 firebase.initializeApp(firebaseConfig);
 const database = firebase.database();
+
+// Show a clear message when the database refuses or can't be reached
+function showDbError(err) {
+    console.error('Firebase error:', err);
+    const code = err && err.code ? err.code : 'unknown';
+    alert('Could not connect to the chat database (' + code + '). ' +
+          (code === 'PERMISSION_DENIED'
+              ? 'The database rules are blocking access.'
+              : 'Please check the database URL and rules.'));
+    window.location.reload();
+}
 
 //
 // STEP 2: DOM ELEMENT REFERENCES & GLOBAL STATE VARIABLES
@@ -43,15 +57,25 @@ let chatRoomId = null;
 let chatUsers = {};
 let typingTimeout;
 
-// Sticker Data
-const stickers = [
-    'https://raw.githubusercontent.com/google/gemini-pro-chat-bot/main/app/src/main/res/drawable/sticker_1.png',
-    'https://raw.githubusercontent.com/google/gemini-pro-chat-bot/main/app/src/main/res/drawable/sticker_2.png',
-    'https://raw.githubusercontent.com/google/gemini-pro-chat-bot/main/app/src/main/res/drawable/sticker_3.png',
-    'https://raw.githubusercontent.com/google/gemini-pro-chat-bot/main/app/src/main/res/drawable/sticker_4.png',
-    'https://raw.githubusercontent.com/google/gemini-pro-chat-bot/main/app/src/main/res/drawable/sticker_5.png',
-    'https://raw.githubusercontent.com/google/gemini-pro-chat-bot/main/app/src/main/res/drawable/sticker_6.png',
+// Sticker Data: animated stickers from Google's Noto Animated Emoji CDN
+// (no API key needed). Each entry is the emoji's Unicode code point.
+const STICKER_CODES = [
+    '1f602', // laughing
+    '1f60d', // heart eyes
+    '1f60e', // cool
+    '1f62d', // crying
+    '1f621', // angry
+    '1f973', // party
+    '1f525', // fire
+    '2764_fe0f', // heart
+    '1f44d', // thumbs up
+    '1f389', // celebration
+    '1f914', // thinking
+    '1f631'  // shocked
 ];
+const stickers = STICKER_CODES.map(code =>
+    `https://fonts.gstatic.com/s/e/notoemoji/latest/${code}/512.gif`
+);
 
 //
 // STEP 3: INITIALIZATION & EVENT LISTENERS
@@ -63,6 +87,8 @@ function initializeStickerPanel() {
         const stickerImg = document.createElement('img');
         stickerImg.src = url;
         stickerImg.className = 'sticker-item';
+        stickerImg.loading = 'lazy';
+        stickerImg.onerror = () => stickerImg.remove();
         stickerImg.addEventListener('click', () => {
             sendSticker(url);
             stickerPanel.classList.add('hidden'); // Hide panel after sending
@@ -115,11 +141,16 @@ async function findOrCreateChat() {
     });
 
     // Part 2: Add self to lobby and try to become a "creator".
-    await myLobbyRef.set({
-        interests: selectedInterests,
-        username: userName,
-        timestamp: firebase.database.ServerValue.TIMESTAMP
-    });
+    try {
+        await myLobbyRef.set({
+            interests: selectedInterests,
+            username: userName,
+            timestamp: firebase.database.ServerValue.TIMESTAMP
+        });
+    } catch (err) {
+        showDbError(err);
+        return;
+    }
     myLobbyRef.onDisconnect().remove();
 
     // Listen for lobby changes to find partners.
@@ -131,8 +162,15 @@ async function findOrCreateChat() {
         const lobbyUsers = snapshot.val();
         if (!lobbyUsers) return;
 
+        // Ignore ghost entries (users who closed the tab without being removed)
+        // and malformed records.
+        const MAX_LOBBY_AGE_MS = 5 * 60 * 1000;
+        const now = Date.now();
         const potentialPartners = Object.entries(lobbyUsers).filter(([id, data]) =>
-            id !== userId && data.interests.some(interest => selectedInterests.includes(interest))
+            id !== userId &&
+            data && Array.isArray(data.interests) &&
+            (!data.timestamp || now - data.timestamp < MAX_LOBBY_AGE_MS) &&
+            data.interests.some(interest => selectedInterests.includes(interest))
         );
 
         if (potentialPartners.length >= 2) {
@@ -144,8 +182,13 @@ async function findOrCreateChat() {
             const newChatRoomId = allUserIds.join('_');
 
             // Invite the other two users.
-            await database.ref(`user_invites/${partner1[0]}`).set({ roomId: newChatRoomId });
-            await database.ref(`user_invites/${partner2[0]}`).set({ roomId: newChatRoomId });
+            try {
+                await database.ref(`user_invites/${partner1[0]}`).set({ roomId: newChatRoomId });
+                await database.ref(`user_invites/${partner2[0]}`).set({ roomId: newChatRoomId });
+            } catch (err) {
+                showDbError(err);
+                return;
+            }
 
             // Enter the chat yourself.
             chatRoomId = newChatRoomId;
@@ -166,7 +209,7 @@ async function startChat() {
 
     const myPresenceRef = database.ref(`chatRooms/${chatRoomId}/presence/${userId}`);
     myPresenceRef.onDisconnect().remove();
-    myPresenceRef.set({ username: userName });
+    await myPresenceRef.set({ username: userName }).catch(showDbError);
 
     listenForMessages();
     listenForTyping();
