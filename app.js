@@ -51,50 +51,73 @@ const stickerBtn = document.getElementById('sticker-btn');
 const stickerPanel = document.getElementById('sticker-panel');
 
 let selectedInterests = [];
-let userId = 'user_' + Math.random().toString(36).substr(2, 9);
-let userName = 'User' + Math.floor(Math.random() * 1000);
+let userId = null; // set after anonymous sign-in
+const ANIMALS = { Fox:'🦊', Owl:'🦉', Panda:'🐼', Tiger:'🐯', Wolf:'🐺', Koala:'🐨', Otter:'🦦', Lion:'🦁', Frog:'🐸', Hawk:'🦅' };
+const NAME_COLORS = ['Blue','Red','Green','Gold','Pink','Teal','Violet','Amber'];
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+let userName = pick(NAME_COLORS) + ' ' + pick(Object.keys(ANIMALS));   // e.g. "Blue Fox"
+let searchToken = 0, activeSearch = null;
+const blockedUsers = new Set();
+const recentMessages = [];
+
+// Anonymous sign-in gives every visitor a private, secure ID.
+// If it is unavailable (e.g. not enabled yet) we fall back to a temporary ID so the app keeps working.
+const authReady = firebase.auth().signInAnonymously()
+    .then(cred => { userId = cred.user.uid; return true; })
+    .catch(err => {
+        console.warn('Anonymous sign-in unavailable, using temporary ID:', err);
+        userId = 'user_' + Math.random().toString(36).substr(2, 9);
+        return false;
+    });
 let chatRoomId = null;
 let chatUsers = {};
 let typingTimeout;
 let lobbyHeartbeat;
+let chatStarted = false;   // guards against starting the chat twice (caused duplicate messages)
+let matching = false;      // one matching attempt at a time
+let hadGroup = false;      // true once at least 2 people were in the room together
+let leaving = false, closing = false, startTimer;
+const MAX_PARTNERS = 2;    // groups of 2-3 people (minimum 2)
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// Sticker Data: animated stickers from Google's Noto Animated Emoji CDN
-// (no API key needed). Each entry is the emoji's Unicode code point.
-const STICKER_CODES = [
-    '1f602', // laughing
-    '1f60d', // heart eyes
-    '1f60e', // cool
-    '1f62d', // crying
-    '1f621', // angry
-    '1f973', // party
-    '1f525', // fire
-    '2764_fe0f', // heart
-    '1f44d', // thumbs up
-    '1f389', // celebration
-    '1f914', // thinking
-    '1f631'  // shocked
-];
-const stickers = STICKER_CODES.map(code =>
-    `https://fonts.gstatic.com/s/e/notoemoji/latest/${code}/512.gif`
-);
+// Emoji picker data (emoji only: no images and no links are allowed in this chat)
+const EMOJIS = ['😀','😂','🤣','😊','😍','😘','😎','🤔','😅','😭','😡','🥳',
+    '😴','🤯','😱','🙄','😏','🥺','🤗','🙏','👍','👎','👏','🙌','💪','✌️','👋','🤝',
+    '❤️','💔','🔥','✨','🎉','💯','🌹','☕','🍕','🎶','⚽','🌍'];
+
+// Detects links / web addresses, including simple obfuscations like "site . com"
+const LINK_PATTERN = /(https?:|ftp:|www\.|\bt\.me\b|[a-z0-9-]+\s*\.\s*(com|net|org|io|app|me|ly|gg|xyz|co|info|biz|link|site|online|shop|dev|bd)\b|[a-z0-9-]+\.[a-z]{2,}\/)/i;
+const containsLink = text => LINK_PATTERN.test(text.replace(/\s*\[?\(?dot\)?\]?\s*/gi, '.'));
+
+// True when a message is only 1-3 emoji (shown large, without a bubble)
+function isEmojiOnly(text) {
+    const t = text.trim();
+    if (!/^(?:\p{Extended_Pictographic}|\u200d|\ufe0f|\s)+$/u.test(t)) return false;
+    return (t.match(/\p{Extended_Pictographic}/gu) || []).length <= 3;
+}
+
+// Small temporary notice above the message box
+function showNotice(text) {
+    typingIndicatorDiv.textContent = text;
+    setTimeout(() => { if (typingIndicatorDiv.textContent === text) typingIndicatorDiv.textContent = ''; }, 2500);
+}
 
 //
 // STEP 3: INITIALIZATION & EVENT LISTENERS
 //
 
-// Populates the sticker panel with clickable stickers
+// Fills the emoji panel; tapping an emoji adds it to the message box
 function initializeStickerPanel() {
-    stickers.forEach(url => {
-        const stickerImg = document.createElement('img');
-        stickerImg.src = url;
-        stickerImg.className = 'sticker-item';
-        stickerImg.loading = 'lazy';
-        stickerImg.onerror = () => stickerImg.remove();
-        stickerImg.addEventListener('click', () => {
-            sendSticker(url);
-            stickerPanel.classList.add('hidden'); // Hide panel after sending
+    EMOJIS.forEach(emoji => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'emoji-item';
+        btn.textContent = emoji;
+        btn.addEventListener('click', () => {
+            messageInput.value += emoji;
+            messageInput.focus();
         });
-        stickerPanel.appendChild(stickerImg);
+        stickerPanel.appendChild(btn);
     });
 }
 
@@ -110,15 +133,38 @@ interestsList.addEventListener('click', (e) => {
     }
 });
 
-findChatBtn.addEventListener('click', () => {
+const ageCheckbox = document.getElementById('age-check');
+const cancelSearchBtn = document.getElementById('cancel-search-btn');
+const reportBtn = document.getElementById('report-btn');
+ageCheckbox.addEventListener('change', () => { findChatBtn.disabled = !ageCheckbox.checked; });
+
+findChatBtn.addEventListener('click', async () => {
+    if (!ageCheckbox.checked) { alert('Please confirm you are 18 or older.'); return; }
     if (selectedInterests.length === 0) {
         alert('Please select at least one interest.');
         return;
     }
     loadingIndicator.classList.remove('hidden');
     findChatBtn.disabled = true;
+    await authReady;
     findOrCreateChat();
 });
+
+// Stop searching and go back to the topic screen
+async function cancelSearch() {
+    searchToken++;                       // invalidates any running search callbacks
+    if (activeSearch) {
+        const { lobbyRef, myLobbyRef, myInviteRef } = activeSearch;
+        lobbyRef.off(); myInviteRef.off();
+        clearInterval(lobbyHeartbeat);
+        myLobbyRef.onDisconnect().cancel(); myInviteRef.onDisconnect().cancel();
+        try { await Promise.all([myLobbyRef.remove(), myInviteRef.remove()]); } catch (e) { console.warn(e); }
+        activeSearch = null;
+    }
+    loadingIndicator.classList.add('hidden');
+    findChatBtn.disabled = !ageCheckbox.checked;
+}
+cancelSearchBtn.addEventListener('click', cancelSearch);
 
 //
 // STEP 3b: AUTOMATIC DATABASE CLEANUP
@@ -147,13 +193,13 @@ function cleanupSession(roomId, memberIds = []) {
 }
 
 async function cleanupStaleData() {
+    if (!userId) return;
     try {
         const now = serverNow();
-        const [lobbySnap, inviteSnap, roomsSnap, msgSnap] = await Promise.all([
+        const [lobbySnap, inviteSnap, roomsSnap] = await Promise.all([
             database.ref('lobby').once('value'),
             database.ref('user_invites').once('value'),
-            database.ref('chatRooms').once('value'),
-            database.ref('messages').limitToFirst(100).once('value')
+            database.ref('chatRooms').once('value')
         ]);
         const updates = {};
 
@@ -167,20 +213,13 @@ async function cleanupStaleData() {
             if (c.key === userId) return;
             if (!d || !d.timestamp || now - d.timestamp > STALE_MS) updates[`user_invites/${c.key}`] = null;
         });
-        // Rooms nobody is in any more
+        // Rooms nobody is in any more (their messages go with them)
         roomsSnap.forEach(c => {
             if (c.key === chatRoomId) return;
             if (!c.child('presence').exists()) {
                 updates[`chatRooms/${c.key}`] = null;
                 updates[`messages/${c.key}`] = null;
             }
-        });
-        // Messages whose room no longer exists (and that are not brand new)
-        msgSnap.forEach(c => {
-            if (c.key === chatRoomId || roomsSnap.hasChild(c.key)) return;
-            let latest = 0;
-            c.forEach(m => { latest = Math.max(latest, m.child('timestamp').val() || 0); });
-            if (!latest || now - latest > 60 * 1000) updates[`messages/${c.key}`] = null;
         });
 
         if (Object.keys(updates).length) await database.ref().update(updates);
@@ -192,28 +231,37 @@ async function cleanupStaleData() {
 //
 // STEP 4: USER MATCHING LOGIC (WITH CRITICAL MESSAGING FIX)
 //
+// Atomically claim a lobby user so two people can never grab each other at once.
+function claimNode(ref) {
+    return ref.transaction(cur => {
+        if (cur && typeof cur === 'object' && !cur.claimedBy) return { ...cur, claimedBy: userId };
+        return undefined; // missing or already claimed: abort
+    }).then(result => result.committed);
+}
+
 async function findOrCreateChat() {
     const lobbyRef = database.ref('lobby');
     const myLobbyRef = lobbyRef.child(userId);
     const myInviteRef = database.ref(`user_invites/${userId}`);
+    const token = ++searchToken;
+    activeSearch = { lobbyRef, myLobbyRef, myInviteRef };
     myInviteRef.onDisconnect().remove();   // unread invite disappears if we leave
     cleanupStaleData();                    // clear ghosts before searching
 
-    // Part 1: Every user listens for a direct invitation.
+    // Part 1: wait for a direct invitation from someone who matched with us.
     myInviteRef.on('value', async (snapshot) => {
-        if (snapshot.exists()) {
-            chatRoomId = snapshot.val().roomId;
-            myInviteRef.off();
-            myInviteRef.remove();
-            lobbyRef.off();
-            clearInterval(lobbyHeartbeat);
-            myLobbyRef.onDisconnect().cancel();
-            myLobbyRef.remove();
-            await startChat();
-        }
+        if (token !== searchToken || !snapshot.exists() || chatStarted || chatRoomId) return;
+        chatRoomId = snapshot.val().roomId;
+        myInviteRef.off();
+        myInviteRef.remove();
+        lobbyRef.off();
+        clearInterval(lobbyHeartbeat);
+        myLobbyRef.onDisconnect().cancel();
+        myLobbyRef.remove();
+        await startChat();
     });
 
-    // Part 2: Add self to lobby and try to become a "creator".
+    // Part 2: join the lobby.
     try {
         await myLobbyRef.set({
             interests: selectedInterests,
@@ -224,6 +272,7 @@ async function findOrCreateChat() {
         showDbError(err);
         return;
     }
+    if (token !== searchToken) { myLobbyRef.remove(); return; }   // cancelled while joining
     myLobbyRef.onDisconnect().remove();
 
     // Keep our timestamp fresh while waiting so others know we are still here.
@@ -231,54 +280,70 @@ async function findOrCreateChat() {
         myLobbyRef.child('timestamp').set(firebase.database.ServerValue.TIMESTAMP);
     }, 30000);
 
-    // Listen for lobby changes to find partners.
+    // Part 3: look for partners. A chat needs at least 2 people (you + 1 partner).
     lobbyRef.on('value', async (snapshot) => {
-        if (chatRoomId) {
-            lobbyRef.off();
-            return;
-        }
+        if (token !== searchToken) return;
+        if (chatRoomId) { lobbyRef.off(); return; }
+        if (matching) return;
         const lobbyUsers = snapshot.val();
         if (!lobbyUsers) return;
 
-        // Ignore ghost entries (users who closed the tab without being removed)
-        // and malformed records.
-        const MAX_LOBBY_AGE_MS = 90 * 1000; // heartbeat refreshes every 30s
+        const me = lobbyUsers[userId];
+        if (me && me.claimedBy && me.claimedBy !== userId) return; // someone is already forming a chat with us
+
         const now = serverNow();
+        const MAX_LOBBY_AGE_MS = 90 * 1000; // heartbeat refreshes every 30s
         const potentialPartners = Object.entries(lobbyUsers).filter(([id, data]) =>
             id !== userId &&
-            data && Array.isArray(data.interests) &&
+            data && Array.isArray(data.interests) && !data.claimedBy &&
             (!data.timestamp || now - data.timestamp < MAX_LOBBY_AGE_MS) &&
-            data.interests.some(interest => selectedInterests.includes(interest))
+            (selectedInterests.includes('Random') || data.interests.includes('Random') ||
+             data.interests.some(interest => selectedInterests.includes(interest)))
         );
+        if (potentialPartners.length < 1) return;
 
-        if (potentialPartners.length >= 2) {
-            lobbyRef.off();
-            const partner1 = potentialPartners[0];
-            const partner2 = potentialPartners[1];
-            // CRITICAL FIX: Create a shared ID that is the same for all 3 users.
-            const allUserIds = [userId, partner1[0], partner2[0]].sort();
-            const newChatRoomId = allUserIds.join('_');
+        matching = true;
+        try {
+            await sleep(Math.random() * 400);               // jitter so two users don't claim each other at the same moment
+            if (chatRoomId || token !== searchToken) return;
+            if (!(await claimNode(myLobbyRef))) return;     // someone claimed us first: wait for their invite
 
-            // Invite the other two users.
-            try {
-                await database.ref(`user_invites/${partner1[0]}`).set({ roomId: newChatRoomId, timestamp: firebase.database.ServerValue.TIMESTAMP });
-                await database.ref(`user_invites/${partner2[0]}`).set({ roomId: newChatRoomId, timestamp: firebase.database.ServerValue.TIMESTAMP });
-            } catch (err) {
-                showDbError(err);
+            const claimed = [];
+            for (const [pid] of potentialPartners.slice(0, MAX_PARTNERS)) {
+                if (await claimNode(lobbyRef.child(pid))) claimed.push(pid);
+            }
+            if (token !== searchToken) {                    // cancelled meanwhile: release everyone we claimed
+                await Promise.all([...claimed.map(pid => lobbyRef.child(pid).child('claimedBy').remove()),
+                                   myLobbyRef.child('claimedBy').remove()]).catch(() => {});
+                return;
+            }
+            if (claimed.length === 0) {                     // nobody available after all: release ourselves
+                await myLobbyRef.child('claimedBy').remove();
                 return;
             }
 
-            // Enter the chat yourself.
+            const newChatRoomId = [userId, ...claimed].sort().join('_');
+            for (const pid of claimed) {
+                await database.ref(`user_invites/${pid}`).set({
+                    roomId: newChatRoomId,
+                    timestamp: firebase.database.ServerValue.TIMESTAMP
+                });
+            }
+
+            // Enter the chat ourselves and tidy the lobby.
+            lobbyRef.off();
             chatRoomId = newChatRoomId;
             myInviteRef.off();
             myInviteRef.remove();
             clearInterval(lobbyHeartbeat);
             myLobbyRef.onDisconnect().cancel();
-            myLobbyRef.remove(); // FIX: creator used to stay in the lobby forever as a ghost
-            // Take the matched partners out of the lobby so nobody else grabs them
-            database.ref(`lobby/${partner1[0]}`).remove();
-            database.ref(`lobby/${partner2[0]}`).remove();
+            myLobbyRef.remove();
+            claimed.forEach(pid => lobbyRef.child(pid).remove());
             await startChat();
+        } catch (err) {
+            showDbError(err);
+        } finally {
+            matching = false;
         }
     });
 }
@@ -288,6 +353,9 @@ async function findOrCreateChat() {
 // STEP 5: CHAT ROOM FUNCTIONALITY
 //
 async function startChat() {
+    if (chatStarted) return;           // FIX: never start twice (this caused every message to arrive twice)
+    chatStarted = true;
+
     interestSelectionDiv.classList.add('hidden');
     chatContainerDiv.classList.remove('hidden');
 
@@ -299,12 +367,32 @@ async function startChat() {
     listenForTyping();
     listenForPresenceChanges();
     listenForRoomClosure();
+
+    // A chat needs at least 2 people: if nobody else shows up, end it.
+    startTimer = setTimeout(() => {
+        if (!hadGroup) closeRoom('Nobody else joined. Please try again.');
+    }, 30000);
+}
+
+// End the chat for this user, wipe the room's data, and return to the start screen.
+function closeRoom(message) {
+    if (closing || leaving) return;
+    closing = true;
+    clearTimeout(startTimer);
+    if (message) alert(message);
+    cleanupSession(chatRoomId, Object.keys(chatUsers))
+        .catch(err => console.warn(err))
+        .finally(() => window.location.reload());
 }
 
 function listenForMessages() {
     const messagesRef = database.ref(`messages/${chatRoomId}`);
     messagesRef.on('child_added', snapshot => {
         displayMessage(snapshot.key, snapshot.val());
+    });
+    messagesRef.on('child_removed', snapshot => {
+        const el = document.getElementById(snapshot.key);
+        if (el) el.remove();
     });
 }
 
@@ -322,19 +410,22 @@ function listenForPresenceChanges() {
     const presenceRef = database.ref(`chatRooms/${chatRoomId}/presence`);
     presenceRef.on('value', (snap) => {
         chatUsers = snap.val() || {};
+        const count = Object.keys(chatUsers).length;
         updatePresenceUI();
+        if (count >= 2) {
+            hadGroup = true;
+            clearTimeout(startTimer);
+        } else if (hadGroup && !leaving) {
+            // Only one person is left, so the chat can't continue (minimum is 2).
+            closeRoom('Everyone else has left, so this chat has ended.');
+        }
     });
 }
 
 function listenForRoomClosure() {
     const roomRef = database.ref(`chatRooms/${chatRoomId}`);
     roomRef.on('value', (snap) => {
-        if (!snap.exists()) {
-            alert('The chat room has been closed.');
-            cleanupSession(null)
-                .catch(err => console.warn(err))
-                .finally(() => window.location.reload());
-        }
+        if (!snap.exists() && !closing && !leaving) closeRoom('This chat has ended.');
     });
 }
 
@@ -348,6 +439,10 @@ function sendMessage() {
     if (sendBtn.disabled) return;
     const text = messageInput.value.trim();
     if (text === '') return;
+    if (containsLink(text)) {
+        showNotice('Links are not allowed. Only text and emoji.');
+        return;
+    }
     
     // FIX: Disable the button immediately.
     sendBtn.disabled = true;
@@ -363,6 +458,7 @@ function sendMessage() {
     database.ref(`messages/${chatRoomId}`).push(message)
         .then(() => {
             messageInput.value = '';
+            stickerPanel.classList.add('hidden');
             database.ref(`chatRooms/${chatRoomId}/typing/${userId}`).remove();
         })
         .catch((error) => console.error("Error sending message: ", error))
@@ -371,18 +467,6 @@ function sendMessage() {
             sendBtn.disabled = false;
             messageInput.focus();
         });
-}
-
-// Sends a sticker message
-function sendSticker(stickerUrl) {
-    const message = {
-        type: 'sticker',
-        content: stickerUrl,
-        senderId: userId,
-        username: userName,
-        timestamp: firebase.database.ServerValue.TIMESTAMP
-    };
-    database.ref(`messages/${chatRoomId}`).push(message);
 }
 
 // Event Listeners for sending
@@ -399,69 +483,107 @@ stickerBtn.addEventListener('click', () => stickerPanel.classList.toggle('hidden
 //
 // STEP 7: UI DISPLAY AND ACTIONS
 //
-const userColors = {};
+function hashString(str) {
+    let h = 0;
+    for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) >>> 0;
+    return h;
+}
+const AVATAR_COLORS = ['#3b6ea5', '#00796B', '#C2185B', '#F57C00', '#512DA8', '#D32F2F', '#5d4037', '#455a64'];
+
+// Same name = same emoji and colour on everybody's screen
 function getUserAvatar(uid, uname) {
-    if (!userColors[uid]) {
-        const colors = ['#3700B3', '#00796B', '#C2185B', '#F57C00', '#512DA8', '#D32F2F'];
-        userColors[uid] = colors[Math.floor(Math.random() * colors.length)];
-    }
     const avatar = document.createElement('div');
     avatar.className = 'avatar';
-    avatar.style.backgroundColor = userColors[uid];
-    avatar.textContent = uname.charAt(0).toUpperCase();
+    avatar.style.backgroundColor = AVATAR_COLORS[hashString(uname) % AVATAR_COLORS.length];
+    avatar.textContent = ANIMALS[uname.split(' ').pop()] || uname.charAt(0).toUpperCase();
+    avatar.title = 'Tap to block this user';
+    avatar.addEventListener('click', () => blockUser(uid, uname));
     return avatar;
 }
 
-// Displays both text and sticker messages correctly
+// Hide everything from one user, on this device only
+function blockUser(uid, uname) {
+    if (!confirm(`Block ${uname}? You won't see their messages.`)) return;
+    blockedUsers.add(uid);
+    document.querySelectorAll('.message-group').forEach(el => { if (el.dataset.sender === uid) el.remove(); });
+}
+
+// Shows text and emoji only; images, stickers and links are blocked
 function displayMessage(msgId, message) {
+    if (document.getElementById(msgId)) return;                     // ignore duplicates
+    if (message.type !== 'text' || typeof message.content !== 'string') return;
+    if (blockedUsers.has(message.senderId)) return;
+
+    const linkBlocked = containsLink(message.content);
+    const text = linkBlocked ? '🚫 Link removed' : message.content;
+    recentMessages.push({ senderId: message.senderId, username: message.username, content: text });
+    if (recentMessages.length > 30) recentMessages.shift();
+
     const msgGroup = document.createElement('div');
     msgGroup.className = 'message-group';
     msgGroup.id = msgId;
+    msgGroup.dataset.sender = message.senderId;
 
     const msgContent = document.createElement('div');
     msgContent.className = 'message-content';
+    const isMine = message.senderId === userId;
 
-    if (message.type === 'sticker') {
-        msgContent.classList.add('sticker');
-        const stickerImg = document.createElement('img');
-        stickerImg.src = message.content;
-        stickerImg.className = 'sticker-in-message';
-        msgContent.appendChild(stickerImg);
-    } else {
-        const msgText = document.createElement('p');
-        msgText.className = 'message-text';
-        msgText.textContent = message.content;
-        msgContent.appendChild(msgText);
+    if (!isMine) {
+        const nameEl = document.createElement('p');
+        nameEl.className = 'message-name';
+        nameEl.textContent = message.username || 'Guest';
+        msgContent.appendChild(nameEl);
     }
+    const msgText = document.createElement('p');
+    msgText.className = 'message-text';
+    msgText.textContent = text;
+    if (!linkBlocked && isEmojiOnly(message.content)) msgContent.classList.add('emoji-only');
+    msgContent.appendChild(msgText);
 
     const msgTime = document.createElement('p');
     msgTime.className = 'message-time';
     msgTime.textContent = new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     msgContent.appendChild(msgTime);
 
-    if (message.senderId === userId) {
+    if (isMine) {
         msgGroup.classList.add('sent');
     } else {
         msgGroup.classList.add('received');
-        const avatar = getUserAvatar(message.senderId, message.username);
-        msgGroup.appendChild(avatar);
+        msgGroup.appendChild(getUserAvatar(message.senderId, message.username || 'Guest'));
     }
-
     msgGroup.appendChild(msgContent);
     chatMessagesDiv.appendChild(msgGroup);
-    // FIX: Corrected variable name for auto-scrolling
-    chatMessagesDiv.scrollTop = chatMessagesDiv.scrollHeight; 
+    chatMessagesDiv.scrollTop = chatMessagesDiv.scrollHeight;
 
-    // Set timer for message to disappear
+    // After 60s the message fades away and its sender also deletes it from the database
     setTimeout(() => {
-        const elToRemove = document.getElementById(msgId);
-        if (elToRemove) {
-            elToRemove.style.transition = 'opacity 0.5s ease';
-            elToRemove.style.opacity = '0';
-            setTimeout(() => elToRemove.remove(), 500);
+        const el = document.getElementById(msgId);
+        if (el) {
+            el.style.transition = 'opacity 0.5s ease';
+            el.style.opacity = '0';
+            setTimeout(() => el.remove(), 500);
         }
+        if (isMine && chatRoomId) database.ref(`messages/${chatRoomId}/${msgId}`).remove().catch(() => {});
     }, 60000);
 }
+
+// Report this chat to the site owner (kept for review in the Firebase console)
+reportBtn.addEventListener('click', async () => {
+    if (!chatRoomId) return;
+    if (!confirm('Report this chat for abuse? The latest messages will be sent for review.')) return;
+    try {
+        await database.ref('reports').push({
+            roomId: chatRoomId,
+            reporterId: userId,
+            timestamp: firebase.database.ServerValue.TIMESTAMP,
+            messages: recentMessages.slice(-20)
+        });
+        showNotice('Report sent. Thank you.');
+    } catch (err) {
+        console.warn(err);
+        showNotice('Could not send the report.');
+    }
+});
 
 function updatePresenceUI() {
     userPresenceDiv.innerHTML = '';
@@ -472,24 +594,42 @@ function updatePresenceUI() {
     userPresenceDiv.appendChild(presenceEl);
 }
 
-leaveChatBtn.addEventListener('click', () => {
-    if (chatRoomId) {
-        // Wait for the cleanup to finish before reloading, otherwise the reload can cancel it
-        cleanupSession(chatRoomId, Object.keys(chatUsers))
-            .catch(err => console.warn(err))
-            .finally(() => window.location.reload());
+leaveChatBtn.addEventListener('click', async () => {
+    if (!chatRoomId || leaving || closing) return;
+    leaving = true;
+    clearTimeout(startTimer);
+    try {
+        const snap = await database.ref(`chatRooms/${chatRoomId}/presence`).once('value');
+        if (snap.numChildren() <= 2) {
+            // We are the 2nd-last person: the chat ends for everyone.
+            await cleanupSession(chatRoomId, Object.keys(chatUsers));
+        } else {
+            // Others remain: just remove ourselves and let the chat continue.
+            await database.ref().update({
+                [`chatRooms/${chatRoomId}/presence/${userId}`]: null,
+                [`chatRooms/${chatRoomId}/typing/${userId}`]: null,
+                [`lobby/${userId}`]: null,
+                [`user_invites/${userId}`]: null
+            });
+        }
+    } catch (err) {
+        console.warn(err);
     }
+    window.location.reload();
 });
 
 //
 // STEP 8: INITIALIZE THE APP
 //
 initializeStickerPanel();
-cleanupStaleData();
-setInterval(cleanupStaleData, STALE_MS);
 
 // Live count of people currently waiting in the lobby
-(function showWaitingCount() {
+authReady.then(() => {
+    // Sweep leftovers now, then every ~5 minutes while the page is visible (random offset spreads the load)
+    cleanupStaleData();
+    setInterval(() => { if (document.visibilityState === 'visible') cleanupStaleData(); },
+                5 * 60 * 1000 + Math.floor(Math.random() * 60000));
+
     const el = document.getElementById('online-count');
     if (!el) return;
     database.ref('lobby').on('value', snap => {
@@ -501,4 +641,4 @@ setInterval(cleanupStaleData, STALE_MS);
         });
         el.textContent = n === 1 ? '1 PERSON WAITING' : n + ' PEOPLE WAITING';
     }, () => { el.textContent = ''; });
-})();
+});
