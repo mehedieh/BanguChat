@@ -4,8 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Bangu Chat</title>
+    <meta name="theme-color" content="#eaf1f8">
     <!-- Link to Google Fonts and Material Icons -->
-    <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Poppins:wght@400;500;600&display=swap" rel="stylesheet">
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
 </head>
@@ -14,10 +15,13 @@
     <div id="interest-selection-container">
         <div class="interest-card">
             <!-- Logo Image -->
-  <img src="https://raw.githubusercontent.com/mehedieh/BanguChat/refs/heads/main/logo.png" alt="Chatbox Logo" class="logo-image">
+  <img src="https://raw.githubusercontent.com/mehedieh/BanguChat/refs/heads/main/logo.png" alt="BanguChat logo" class="logo-image">
+            <h1 class="wordmark">BANGU<span>CHAT</span></h1>
+            <p class="card-tagline">Chat with strangers anonymously</p>
+            <div id="online-count" class="online-count">&nbsp;</div>
 
-            <h2 class="card-title">Select Your Interests</h2>
-            <p class="card-subtitle">Choose topics to find a chat with like-minded people.</p>
+            <h2 class="card-title">Pick your topics</h2>
+            <p class="card-subtitle">Choose what you want to talk about and we'll find people who feel the same.</p>
             <div id="interests-list">
                 <!-- Interest buttons -->
                 <button class="interest-btn">Politics</button>
@@ -67,7 +71,7 @@
                 <button id="sticker-btn" class="icon-btn" aria-label="Open Stickers">
                     <i class="material-icons">sentiment_satisfied_alt</i>
                 </button>
-                <input type="text" id="message-input" placeholder="Type a message...">
+                <input type="text" id="message-input" placeholder="Type a message..." autocomplete="off" maxlength="500">
                 <button id="send-btn" class="icon-btn send-btn" aria-label="Send Message">
                     <i class="material-icons">send</i>
                 </button>
