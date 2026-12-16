@@ -121,12 +121,83 @@ findChatBtn.addEventListener('click', () => {
 });
 
 //
+// STEP 3b: AUTOMATIC DATABASE CLEANUP
+//
+// Firebase Realtime Database has no built-in expiry, so cleanup is done here:
+//  - cleanupSession(): wipes everything belonging to a group when its session ends
+//  - cleanupStaleData(): sweeps leftovers (ghost lobby users, unread invites,
+//    empty rooms, orphaned messages). Runs on load, when searching, and every 2 min.
+let serverOffset = 0;
+database.ref('.info/serverTimeOffset').on('value', s => { serverOffset = s.val() || 0; });
+const serverNow = () => Date.now() + serverOffset;
+
+const STALE_MS = 2 * 60 * 1000;   // lobby/invite entries older than this are ghosts
+
+function cleanupSession(roomId, memberIds = []) {
+    const updates = {};
+    if (roomId) {
+        updates[`chatRooms/${roomId}`] = null;
+        updates[`messages/${roomId}`] = null;
+    }
+    [userId, ...memberIds].forEach(id => {
+        updates[`lobby/${id}`] = null;
+        updates[`user_invites/${id}`] = null;
+    });
+    return database.ref().update(updates);
+}
+
+async function cleanupStaleData() {
+    try {
+        const now = serverNow();
+        const [lobbySnap, inviteSnap, roomsSnap, msgSnap] = await Promise.all([
+            database.ref('lobby').once('value'),
+            database.ref('user_invites').once('value'),
+            database.ref('chatRooms').once('value'),
+            database.ref('messages').limitToFirst(100).once('value')
+        ]);
+        const updates = {};
+
+        lobbySnap.forEach(c => {
+            const d = c.val();
+            if (c.key === userId) return;
+            if (!d || !d.timestamp || now - d.timestamp > STALE_MS) updates[`lobby/${c.key}`] = null;
+        });
+        inviteSnap.forEach(c => {
+            const d = c.val();
+            if (c.key === userId) return;
+            if (!d || !d.timestamp || now - d.timestamp > STALE_MS) updates[`user_invites/${c.key}`] = null;
+        });
+        // Rooms nobody is in any more
+        roomsSnap.forEach(c => {
+            if (c.key === chatRoomId) return;
+            if (!c.child('presence').exists()) {
+                updates[`chatRooms/${c.key}`] = null;
+                updates[`messages/${c.key}`] = null;
+            }
+        });
+        // Messages whose room no longer exists (and that are not brand new)
+        msgSnap.forEach(c => {
+            if (c.key === chatRoomId || roomsSnap.hasChild(c.key)) return;
+            let latest = 0;
+            c.forEach(m => { latest = Math.max(latest, m.child('timestamp').val() || 0); });
+            if (!latest || now - latest > 60 * 1000) updates[`messages/${c.key}`] = null;
+        });
+
+        if (Object.keys(updates).length) await database.ref().update(updates);
+    } catch (err) {
+        console.warn('Cleanup skipped:', err);
+    }
+}
+
+//
 // STEP 4: USER MATCHING LOGIC (WITH CRITICAL MESSAGING FIX)
 //
 async function findOrCreateChat() {
     const lobbyRef = database.ref('lobby');
     const myLobbyRef = lobbyRef.child(userId);
     const myInviteRef = database.ref(`user_invites/${userId}`);
+    myInviteRef.onDisconnect().remove();   // unread invite disappears if we leave
+    cleanupStaleData();                    // clear ghosts before searching
 
     // Part 1: Every user listens for a direct invitation.
     myInviteRef.on('value', async (snapshot) => {
@@ -172,7 +243,7 @@ async function findOrCreateChat() {
         // Ignore ghost entries (users who closed the tab without being removed)
         // and malformed records.
         const MAX_LOBBY_AGE_MS = 90 * 1000; // heartbeat refreshes every 30s
-        const now = Date.now();
+        const now = serverNow();
         const potentialPartners = Object.entries(lobbyUsers).filter(([id, data]) =>
             id !== userId &&
             data && Array.isArray(data.interests) &&
@@ -190,8 +261,8 @@ async function findOrCreateChat() {
 
             // Invite the other two users.
             try {
-                await database.ref(`user_invites/${partner1[0]}`).set({ roomId: newChatRoomId });
-                await database.ref(`user_invites/${partner2[0]}`).set({ roomId: newChatRoomId });
+                await database.ref(`user_invites/${partner1[0]}`).set({ roomId: newChatRoomId, timestamp: firebase.database.ServerValue.TIMESTAMP });
+                await database.ref(`user_invites/${partner2[0]}`).set({ roomId: newChatRoomId, timestamp: firebase.database.ServerValue.TIMESTAMP });
             } catch (err) {
                 showDbError(err);
                 return;
@@ -204,6 +275,9 @@ async function findOrCreateChat() {
             clearInterval(lobbyHeartbeat);
             myLobbyRef.onDisconnect().cancel();
             myLobbyRef.remove(); // FIX: creator used to stay in the lobby forever as a ghost
+            // Take the matched partners out of the lobby so nobody else grabs them
+            database.ref(`lobby/${partner1[0]}`).remove();
+            database.ref(`lobby/${partner2[0]}`).remove();
             await startChat();
         }
     });
@@ -257,7 +331,9 @@ function listenForRoomClosure() {
     roomRef.on('value', (snap) => {
         if (!snap.exists()) {
             alert('The chat room has been closed.');
-            window.location.reload();
+            cleanupSession(null)
+                .catch(err => console.warn(err))
+                .finally(() => window.location.reload());
         }
     });
 }
@@ -398,9 +474,10 @@ function updatePresenceUI() {
 
 leaveChatBtn.addEventListener('click', () => {
     if (chatRoomId) {
-        database.ref(`chatRooms/${chatRoomId}`).remove();
-        database.ref(`messages/${chatRoomId}`).remove();
-        window.location.reload();
+        // Wait for the cleanup to finish before reloading, otherwise the reload can cancel it
+        cleanupSession(chatRoomId, Object.keys(chatUsers))
+            .catch(err => console.warn(err))
+            .finally(() => window.location.reload());
     }
 });
 
@@ -408,3 +485,20 @@ leaveChatBtn.addEventListener('click', () => {
 // STEP 8: INITIALIZE THE APP
 //
 initializeStickerPanel();
+cleanupStaleData();
+setInterval(cleanupStaleData, STALE_MS);
+
+// Live count of people currently waiting in the lobby
+(function showWaitingCount() {
+    const el = document.getElementById('online-count');
+    if (!el) return;
+    database.ref('lobby').on('value', snap => {
+        const now = serverNow();
+        let n = 0;
+        snap.forEach(child => {
+            const d = child.val();
+            if (d && (!d.timestamp || now - d.timestamp < 90000)) n++;
+        });
+        el.textContent = n === 1 ? '1 PERSON WAITING' : n + ' PEOPLE WAITING';
+    }, () => { el.textContent = ''; });
+})();
