@@ -26,9 +26,11 @@ function showDbError(err) {
     console.error('Firebase error:', err);
     const code = err && err.code ? err.code : 'unknown';
     alert('Could not connect to the chat database (' + code + '). ' +
-          (code === 'PERMISSION_DENIED'
-              ? 'The database rules are blocking access.'
-              : 'Please check the database URL and rules.'));
+          (authError
+              ? 'Sign-in failed (' + authError + '). Enable Anonymous sign-in in Firebase Authentication.'
+              : code === 'PERMISSION_DENIED'
+                  ? 'The database rules are blocking access.'
+                  : 'Please check the database URL and rules.'));
     window.location.reload();
 }
 
@@ -62,9 +64,15 @@ const recentMessages = [];
 
 // Anonymous sign-in gives every visitor a private, secure ID.
 // If it is unavailable (e.g. not enabled yet) we fall back to a temporary ID so the app keeps working.
-const authReady = firebase.auth().signInAnonymously()
+let authError = null;
+// Persistence NONE: every page load / tab is its own anonymous person. Without this, all tabs of the
+// same browser would share ONE identity and could never be matched with each other.
+const authReady = Promise.resolve()
+    .then(() => firebase.auth().setPersistence(firebase.auth.Auth.Persistence.NONE))
+    .then(() => firebase.auth().signInAnonymously())
     .then(cred => { userId = cred.user.uid; return true; })
     .catch(err => {
+        authError = err && err.code ? err.code : String(err);
         console.warn('Anonymous sign-in unavailable, using temporary ID:', err);
         userId = 'user_' + Math.random().toString(36).substr(2, 9);
         return false;
@@ -246,7 +254,7 @@ async function findOrCreateChat() {
     const token = ++searchToken;
     activeSearch = { lobbyRef, myLobbyRef, myInviteRef };
     myInviteRef.onDisconnect().remove();   // unread invite disappears if we leave
-    cleanupStaleData();                    // clear ghosts before searching
+    setTimeout(cleanupStaleData, 4000);    // clear ghosts shortly after (not on the critical path)
 
     // Part 1: wait for a direct invitation from someone who matched with us.
     myInviteRef.on('value', async (snapshot) => {
@@ -293,8 +301,10 @@ async function findOrCreateChat() {
 
         const now = serverNow();
         const MAX_LOBBY_AGE_MS = 90 * 1000; // heartbeat refreshes every 30s
+        // Only the user with the larger ID starts a chat with a pair, so two people
+        // never grab each other at the same moment (no waiting, no retries).
         const potentialPartners = Object.entries(lobbyUsers).filter(([id, data]) =>
-            id !== userId &&
+            id < userId &&
             data && Array.isArray(data.interests) && !data.claimedBy &&
             (!data.timestamp || now - data.timestamp < MAX_LOBBY_AGE_MS) &&
             (selectedInterests.includes('Random') || data.interests.includes('Random') ||
@@ -304,42 +314,45 @@ async function findOrCreateChat() {
 
         matching = true;
         try {
-            await sleep(Math.random() * 400);               // jitter so two users don't claim each other at the same moment
-            if (chatRoomId || token !== searchToken) return;
-            if (!(await claimNode(myLobbyRef))) return;     // someone claimed us first: wait for their invite
+            const targets = potentialPartners.slice(0, MAX_PARTNERS).map(([id]) => id);
+            // Claim ourselves and every partner at the same time (one round trip)
+            const results = await Promise.all([
+                claimNode(myLobbyRef),
+                ...targets.map(pid => claimNode(lobbyRef.child(pid)))
+            ]);
+            const selfOk = results[0];
+            const claimed = targets.filter((pid, i) => results[i + 1]);
+            const release = ids => Promise.all(ids.map(pid => lobbyRef.child(pid).child('claimedBy').remove())).catch(() => {});
 
-            const claimed = [];
-            for (const [pid] of potentialPartners.slice(0, MAX_PARTNERS)) {
-                if (await claimNode(lobbyRef.child(pid))) claimed.push(pid);
-            }
-            if (token !== searchToken) {                    // cancelled meanwhile: release everyone we claimed
-                await Promise.all([...claimed.map(pid => lobbyRef.child(pid).child('claimedBy').remove()),
-                                   myLobbyRef.child('claimedBy').remove()]).catch(() => {});
+            if (!selfOk || token !== searchToken || chatRoomId) {   // someone claimed us first, or we cancelled
+                await release(claimed);
                 return;
             }
-            if (claimed.length === 0) {                     // nobody available after all: release ourselves
+            if (claimed.length === 0) {                              // nobody available after all
                 await myLobbyRef.child('claimedBy').remove();
                 return;
             }
 
             const newChatRoomId = [userId, ...claimed].sort().join('_');
-            for (const pid of claimed) {
-                await database.ref(`user_invites/${pid}`).set({
-                    roomId: newChatRoomId,
-                    timestamp: firebase.database.ServerValue.TIMESTAMP
-                });
-            }
-
-            // Enter the chat ourselves and tidy the lobby.
             lobbyRef.off();
             chatRoomId = newChatRoomId;
             myInviteRef.off();
-            myInviteRef.remove();
             clearInterval(lobbyHeartbeat);
             myLobbyRef.onDisconnect().cancel();
+
+            // Invite partners and open our own chat at the same time
+            await Promise.all([
+                ...claimed.map(pid => database.ref(`user_invites/${pid}`).set({
+                    roomId: newChatRoomId,
+                    timestamp: firebase.database.ServerValue.TIMESTAMP
+                })),
+                startChat()
+            ]);
+
+            // Tidy up in the background
+            myInviteRef.remove();
             myLobbyRef.remove();
             claimed.forEach(pid => lobbyRef.child(pid).remove());
-            await startChat();
         } catch (err) {
             showDbError(err);
         } finally {
