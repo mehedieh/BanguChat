@@ -85,7 +85,6 @@ let chatStarted = false;   // guards against starting the chat twice (caused dup
 let matching = false;      // one matching attempt at a time
 let hadGroup = false;      // true once at least 2 people were in the room together
 let leaving = false, closing = false, startTimer;
-const MAX_PARTNERS = 2;    // groups of 2-3 people (minimum 2)
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // Emoji picker data (emoji only: no images and no links are allowed in this chat)
@@ -158,34 +157,20 @@ findChatBtn.addEventListener('click', async () => {
     findOrCreateChat();
 });
 
-// Stop searching and go back to the topic screen
-async function cancelSearch() {
-    searchToken++;                       // invalidates any running search callbacks
-    if (activeSearch) {
-        const { lobbyRef, myLobbyRef, myInviteRef } = activeSearch;
-        lobbyRef.off(); myInviteRef.off();
-        clearInterval(lobbyHeartbeat);
-        myLobbyRef.onDisconnect().cancel(); myInviteRef.onDisconnect().cancel();
-        try { await Promise.all([myLobbyRef.remove(), myInviteRef.remove()]); } catch (e) { console.warn(e); }
-        activeSearch = null;
-    }
-    loadingIndicator.classList.add('hidden');
-    findChatBtn.disabled = !ageCheckbox.checked;
-}
-cancelSearchBtn.addEventListener('click', cancelSearch);
 
 //
-// STEP 3b: AUTOMATIC DATABASE CLEANUP
+// STEP 3b: LIGHT CLEANUP
 //
-// Firebase Realtime Database has no built-in expiry, so cleanup is done here:
-//  - cleanupSession(): wipes everything belonging to a group when its session ends
-//  - cleanupStaleData(): sweeps leftovers (ghost lobby users, unread invites,
-//    empty rooms, orphaned messages). Runs on load, when searching, and every 2 min.
+// Matching no longer downloads any shared lists, so it stays fast with thousands of users.
 let serverOffset = 0;
 database.ref('.info/serverTimeOffset').on('value', s => { serverOffset = s.val() || 0; });
 const serverNow = () => Date.now() + serverOffset;
+const TS = firebase.database.ServerValue.TIMESTAMP;
 
-const STALE_MS = 2 * 60 * 1000;   // lobby/invite entries older than this are ghosts
+// Every topic button is its own waiting queue
+const QUEUE_NAMES = Array.from(interestsList.querySelectorAll('.interest-btn')).map(b => b.innerText.trim());
+const QUEUE_TTL = 90 * 1000;   // a waiting person who has not refreshed for this long is a ghost
+const CLAIM_TTL = 20 * 1000;   // a half-finished match older than this is abandoned
 
 function cleanupSession(roomId, memberIds = []) {
     const updates = {};
@@ -194,42 +179,26 @@ function cleanupSession(roomId, memberIds = []) {
         updates[`messages/${roomId}`] = null;
     }
     [userId, ...memberIds].forEach(id => {
-        updates[`lobby/${id}`] = null;
         updates[`user_invites/${id}`] = null;
+        updates[`claims/${id}`] = null;
+        QUEUE_NAMES.forEach(q => { updates[`queue/${q}/${id}`] = null; });
     });
     return database.ref().update(updates);
 }
 
-async function cleanupStaleData() {
-    if (!userId) return;
+// Occasionally (10% of visits) remove rooms nobody is in. Only looks at 30 rooms, so it is cheap.
+async function sweepOrphans() {
+    if (!userId || Math.random() > 0.1) return;
     try {
-        const now = serverNow();
-        const [lobbySnap, inviteSnap, roomsSnap] = await Promise.all([
-            database.ref('lobby').once('value'),
-            database.ref('user_invites').once('value'),
-            database.ref('chatRooms').once('value')
-        ]);
+        const snap = await database.ref('chatRooms').limitToFirst(30).once('value');
         const updates = {};
-
-        lobbySnap.forEach(c => {
-            const d = c.val();
-            if (c.key === userId) return;
-            if (!d || !d.timestamp || now - d.timestamp > STALE_MS) updates[`lobby/${c.key}`] = null;
-        });
-        inviteSnap.forEach(c => {
-            const d = c.val();
-            if (c.key === userId) return;
-            if (!d || !d.timestamp || now - d.timestamp > STALE_MS) updates[`user_invites/${c.key}`] = null;
-        });
-        // Rooms nobody is in any more (their messages go with them)
-        roomsSnap.forEach(c => {
+        snap.forEach(c => {
             if (c.key === chatRoomId) return;
             if (!c.child('presence').exists()) {
                 updates[`chatRooms/${c.key}`] = null;
                 updates[`messages/${c.key}`] = null;
             }
         });
-
         if (Object.keys(updates).length) await database.ref().update(updates);
     } catch (err) {
         console.warn('Cleanup skipped:', err);
@@ -237,128 +206,153 @@ async function cleanupStaleData() {
 }
 
 //
-// STEP 4: USER MATCHING LOGIC (WITH CRITICAL MESSAGING FIX)
+// STEP 4: USER MATCHING (OMEGLE STYLE: ONE WAITING QUEUE PER TOPIC, PAIRS OF 2)
 //
-// Atomically claim a lobby user so two people can never grab each other at once.
-function claimNode(ref) {
+// 1. You join the queue of each topic you picked and wait.
+// 2. You also peek at a few people waiting in matching queues (a tiny read, not the whole lobby).
+// 3. To pair up, you "claim" the other person and yourself. A claim can only be taken by one person,
+//    so two people can never grab the same stranger.
+let scanTimer = null;
+
+function claim(ref) {
     return ref.transaction(cur => {
-        if (cur && typeof cur === 'object' && !cur.claimedBy) return { ...cur, claimedBy: userId };
-        return undefined; // missing or already claimed: abort
+        if (cur === null) return { by: userId, ts: TS };                          // free (or not loaded yet)
+        if (cur && cur.by === userId) return cur;                                 // already mine
+        if (cur && cur.ts && serverNow() - cur.ts > CLAIM_TTL) return { by: userId, ts: TS };   // abandoned
+        return undefined;                                                         // taken by someone else
     }).then(result => result.committed);
 }
 
-async function findOrCreateChat() {
-    const lobbyRef = database.ref('lobby');
-    const myLobbyRef = lobbyRef.child(userId);
-    const myInviteRef = database.ref(`user_invites/${userId}`);
-    const token = ++searchToken;
-    activeSearch = { lobbyRef, myLobbyRef, myInviteRef };
-    myInviteRef.onDisconnect().remove();   // unread invite disappears if we leave
-    setTimeout(cleanupStaleData, 4000);    // clear ghosts shortly after (not on the critical path)
+function shuffle(arr) {
+    for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+}
 
-    // Part 1: wait for a direct invitation from someone who matched with us.
+// Stop waiting: drop out of all queues and stop all timers
+function stopSearching() {
+    clearTimeout(scanTimer);
+    clearInterval(lobbyHeartbeat);
+    if (!activeSearch) return Promise.resolve();
+    const { myInviteRef, myQueueRefs } = activeSearch;
+    activeSearch = null;
+    myInviteRef.off();
+    [myInviteRef, ...myQueueRefs].forEach(r => r.onDisconnect().cancel());
+    return Promise.all([myInviteRef.remove(), ...myQueueRefs.map(r => r.remove())]).catch(() => {});
+}
+
+async function tryMatch(token, scanQueues) {
+    if (matching || token !== searchToken || chatRoomId) return;
+    matching = true;
+    try {
+        const now = serverNow();
+        const snaps = await Promise.all(scanQueues.map(q => database.ref(`queue/${q}`).limitToFirst(20).once('value')));
+        const found = new Set();
+        snaps.forEach((snap, i) => snap.forEach(c => {
+            const d = c.val();
+            if (c.key === userId) return;
+            if (!d || !d.ts || now - d.ts > QUEUE_TTL) {
+                database.ref(`queue/${scanQueues[i]}/${c.key}`).remove().catch(() => {});   // ghost: sweep it away
+            } else {
+                found.add(c.key);
+            }
+        }));
+
+        for (const cid of shuffle([...found])) {
+            if (token !== searchToken || chatRoomId) return;
+            const theirClaim = database.ref(`claims/${cid}`);
+            if (!(await claim(theirClaim))) continue;                  // someone else got them: try the next one
+            if (!(await claim(database.ref(`claims/${userId}`)))) {    // someone got us first: let go and wait
+                theirClaim.remove().catch(() => {});
+                return;
+            }
+            if (token !== searchToken || chatRoomId) { theirClaim.remove().catch(() => {}); return; }
+
+            // Matched: open the room and invite them
+            const newChatRoomId = [userId, cid].sort().join('_');
+            chatRoomId = newChatRoomId;
+            await stopSearching();
+            await Promise.all([
+                database.ref(`user_invites/${cid}`).set({ roomId: newChatRoomId, timestamp: TS }),
+                startChat()
+            ]);
+            return;
+        }
+    } catch (err) {
+        showDbError(err);
+    } finally {
+        matching = false;
+    }
+}
+
+// Re-check now and then (rarely needed: whoever arrives second finds the first one at once)
+function scheduleScan(token, scanQueues, attempt = 0) {
+    const delay = Math.min(1500 * Math.pow(1.6, attempt), 10000) * (0.8 + Math.random() * 0.4);
+    scanTimer = setTimeout(async () => {
+        if (token !== searchToken || chatRoomId) return;
+        await tryMatch(token, scanQueues);
+        if (token === searchToken && !chatRoomId) scheduleScan(token, scanQueues, attempt + 1);
+    }, delay);
+}
+
+// Stop searching and go back to the topic screen
+async function cancelSearch() {
+    searchToken++;                       // invalidates any running search callbacks
+    await stopSearching();
+    database.ref(`claims/${userId}`).remove().catch(() => {});
+    loadingIndicator.classList.add('hidden');
+    findChatBtn.disabled = !ageCheckbox.checked;
+}
+cancelSearchBtn.addEventListener('click', cancelSearch);
+
+async function findOrCreateChat() {
+    const token = ++searchToken;
+    const wantsRandom = selectedInterests.includes('Random');
+    // I wait in the queue of every topic I picked ("Random" people wait in the Random queue)
+    const myQueues = wantsRandom ? ['Random'] : [...selectedInterests];
+    // I look for people in my topics + the Random queue (Random people look everywhere)
+    const scanQueues = wantsRandom ? [...QUEUE_NAMES] : [...new Set([...selectedInterests, 'Random'])];
+
+    const myInviteRef = database.ref(`user_invites/${userId}`);
+    const myClaimRef = database.ref(`claims/${userId}`);
+    const myQueueRefs = myQueues.map(q => database.ref(`queue/${q}/${userId}`));
+    activeSearch = { myInviteRef, myQueueRefs };
+    // If the tab closes, everything of ours disappears by itself
+    [myInviteRef, myClaimRef, ...myQueueRefs].forEach(r => r.onDisconnect().remove());
+
+    try {
+        await Promise.all([myClaimRef.remove(), myInviteRef.remove()]);   // start from a clean slate
+    } catch (err) { showDbError(err); return; }
+    if (token !== searchToken) return;
+
+    // Wait for an invitation from someone who matches with us
     myInviteRef.on('value', async (snapshot) => {
         if (token !== searchToken || !snapshot.exists() || chatStarted || chatRoomId) return;
-        chatRoomId = snapshot.val().roomId;
-        myInviteRef.off();
-        myInviteRef.remove();
-        lobbyRef.off();
-        clearInterval(lobbyHeartbeat);
-        myLobbyRef.onDisconnect().cancel();
-        myLobbyRef.remove();
+        const rid = snapshot.val().roomId;
+        if (typeof rid !== 'string' || !rid.includes(userId)) return;
+        chatRoomId = rid;
+        await stopSearching();
         await startChat();
     });
 
-    // Part 2: join the lobby.
+    // Join the queues
     try {
-        await myLobbyRef.set({
-            interests: selectedInterests,
-            username: userName,
-            timestamp: firebase.database.ServerValue.TIMESTAMP
-        });
+        await Promise.all(myQueueRefs.map(r => r.set({ ts: TS, username: userName })));
     } catch (err) {
         showDbError(err);
         return;
     }
-    if (token !== searchToken) { myLobbyRef.remove(); return; }   // cancelled while joining
-    myLobbyRef.onDisconnect().remove();
+    if (token !== searchToken) { myQueueRefs.forEach(r => r.remove()); return; }   // cancelled while joining
 
-    // Keep our timestamp fresh while waiting so others know we are still here.
+    // Keep our entries fresh so others know we are still here (no one listens to these: no traffic fan-out)
     lobbyHeartbeat = setInterval(() => {
-        myLobbyRef.child('timestamp').set(firebase.database.ServerValue.TIMESTAMP);
+        myQueueRefs.forEach(r => r.child('ts').set(TS));
     }, 30000);
 
-    // Part 3: look for partners. A chat needs at least 2 people (you + 1 partner).
-    lobbyRef.on('value', async (snapshot) => {
-        if (token !== searchToken) return;
-        if (chatRoomId) { lobbyRef.off(); return; }
-        if (matching) return;
-        const lobbyUsers = snapshot.val();
-        if (!lobbyUsers) return;
-
-        const me = lobbyUsers[userId];
-        if (me && me.claimedBy && me.claimedBy !== userId) return; // someone is already forming a chat with us
-
-        const now = serverNow();
-        const MAX_LOBBY_AGE_MS = 90 * 1000; // heartbeat refreshes every 30s
-        // Only the user with the larger ID starts a chat with a pair, so two people
-        // never grab each other at the same moment (no waiting, no retries).
-        const potentialPartners = Object.entries(lobbyUsers).filter(([id, data]) =>
-            id < userId &&
-            data && Array.isArray(data.interests) && !data.claimedBy &&
-            (!data.timestamp || now - data.timestamp < MAX_LOBBY_AGE_MS) &&
-            (selectedInterests.includes('Random') || data.interests.includes('Random') ||
-             data.interests.some(interest => selectedInterests.includes(interest)))
-        );
-        if (potentialPartners.length < 1) return;
-
-        matching = true;
-        try {
-            const targets = potentialPartners.slice(0, MAX_PARTNERS).map(([id]) => id);
-            // Claim ourselves and every partner at the same time (one round trip)
-            const results = await Promise.all([
-                claimNode(myLobbyRef),
-                ...targets.map(pid => claimNode(lobbyRef.child(pid)))
-            ]);
-            const selfOk = results[0];
-            const claimed = targets.filter((pid, i) => results[i + 1]);
-            const release = ids => Promise.all(ids.map(pid => lobbyRef.child(pid).child('claimedBy').remove())).catch(() => {});
-
-            if (!selfOk || token !== searchToken || chatRoomId) {   // someone claimed us first, or we cancelled
-                await release(claimed);
-                return;
-            }
-            if (claimed.length === 0) {                              // nobody available after all
-                await myLobbyRef.child('claimedBy').remove();
-                return;
-            }
-
-            const newChatRoomId = [userId, ...claimed].sort().join('_');
-            lobbyRef.off();
-            chatRoomId = newChatRoomId;
-            myInviteRef.off();
-            clearInterval(lobbyHeartbeat);
-            myLobbyRef.onDisconnect().cancel();
-
-            // Invite partners and open our own chat at the same time
-            await Promise.all([
-                ...claimed.map(pid => database.ref(`user_invites/${pid}`).set({
-                    roomId: newChatRoomId,
-                    timestamp: firebase.database.ServerValue.TIMESTAMP
-                })),
-                startChat()
-            ]);
-
-            // Tidy up in the background
-            myInviteRef.remove();
-            myLobbyRef.remove();
-            claimed.forEach(pid => lobbyRef.child(pid).remove());
-        } catch (err) {
-            showDbError(err);
-        } finally {
-            matching = false;
-        }
-    });
+    await tryMatch(token, scanQueues);            // instant match if someone is already waiting
+    if (token === searchToken && !chatRoomId) scheduleScan(token, scanQueues);
 }
 
 
@@ -371,6 +365,7 @@ async function startChat() {
 
     interestSelectionDiv.classList.add('hidden');
     chatContainerDiv.classList.remove('hidden');
+    document.body.classList.add('in-chat');   // pauses the background animation
 
     const myPresenceRef = database.ref(`chatRooms/${chatRoomId}/presence/${userId}`);
     myPresenceRef.onDisconnect().remove();
@@ -446,50 +441,58 @@ function listenForRoomClosure() {
 // STEP 6: SENDING MESSAGES (TEXT & STICKERS) - WITH DOUBLE-SEND FIX
 //
 
-// Sends a text message
+// Typing indicator: one write when you start typing, one when you stop (not one per keystroke)
+let iAmTyping = false;
+function stopTyping() {
+    clearTimeout(typingTimeout);
+    if (iAmTyping && chatRoomId) {
+        iAmTyping = false;
+        database.ref(`chatRooms/${chatRoomId}/typing/${userId}`).remove().catch(() => {});
+    }
+}
+
+// Sends a text message. The box clears instantly: it does not wait for the server.
+let lastSentAt = 0;
 function sendMessage() {
-    // FIX: Check if the button is already disabled to prevent rapid-fire sends.
-    if (sendBtn.disabled) return;
     const text = messageInput.value.trim();
-    if (text === '') return;
+    if (text === '' || !chatRoomId) return;
     if (containsLink(text)) {
         showNotice('Links are not allowed. Only text and emoji.');
         return;
     }
-    
-    // FIX: Disable the button immediately.
-    sendBtn.disabled = true;
+    const nowMs = Date.now();
+    if (nowMs - lastSentAt < 400) return;          // light flood guard (also stops accidental double sends)
+    lastSentAt = nowMs;
 
-    const message = {
+    messageInput.value = '';
+    stickerPanel.classList.add('hidden');
+    messageInput.focus();
+    stopTyping();
+
+    database.ref(`messages/${chatRoomId}`).push({
         type: 'text',
         content: text,
         senderId: userId,
         username: userName,
-        timestamp: firebase.database.ServerValue.TIMESTAMP
-    };
-
-    database.ref(`messages/${chatRoomId}`).push(message)
-        .then(() => {
-            messageInput.value = '';
-            stickerPanel.classList.add('hidden');
-            database.ref(`chatRooms/${chatRoomId}/typing/${userId}`).remove();
-        })
-        .catch((error) => console.error("Error sending message: ", error))
-        .finally(() => {
-            // FIX: Re-enable the button after the operation is complete.
-            sendBtn.disabled = false;
-            messageInput.focus();
-        });
+        timestamp: TS
+    }).catch((error) => {
+        console.error('Error sending message: ', error);
+        if (!messageInput.value) messageInput.value = text;   // give the text back so nothing is lost
+        showNotice('Message failed. Please try again.');
+    });
 }
 
 // Event Listeners for sending
 sendBtn.addEventListener('click', sendMessage);
 messageInput.addEventListener('keyup', (e) => { if (e.key === 'Enter') sendMessage(); });
 messageInput.addEventListener('input', () => {
-    const typingRef = database.ref(`chatRooms/${chatRoomId}/typing/${userId}`);
-    typingRef.set({ username: userName });
+    if (!chatRoomId) return;
+    if (!iAmTyping) {
+        iAmTyping = true;
+        database.ref(`chatRooms/${chatRoomId}/typing/${userId}`).set({ username: userName });
+    }
     clearTimeout(typingTimeout);
-    typingTimeout = setTimeout(() => typingRef.remove(), 2000);
+    typingTimeout = setTimeout(stopTyping, 2000);
 });
 stickerBtn.addEventListener('click', () => stickerPanel.classList.toggle('hidden'));
 
@@ -607,8 +610,9 @@ function updatePresenceUI() {
     userPresenceDiv.appendChild(presenceEl);
 }
 
-leaveChatBtn.addEventListener('click', async () => {
+async function endChat(goNext) {
     if (!chatRoomId || leaving || closing) return;
+    if (goNext) sessionStorage.setItem('bc_next', JSON.stringify(selectedInterests));   // search again after reload
     leaving = true;
     clearTimeout(startTimer);
     try {
@@ -621,7 +625,7 @@ leaveChatBtn.addEventListener('click', async () => {
             await database.ref().update({
                 [`chatRooms/${chatRoomId}/presence/${userId}`]: null,
                 [`chatRooms/${chatRoomId}/typing/${userId}`]: null,
-                [`lobby/${userId}`]: null,
+                [`claims/${userId}`]: null,
                 [`user_invites/${userId}`]: null
             });
         }
@@ -629,29 +633,33 @@ leaveChatBtn.addEventListener('click', async () => {
         console.warn(err);
     }
     window.location.reload();
-});
+}
+leaveChatBtn.addEventListener('click', () => endChat(false));
+document.getElementById('next-btn').addEventListener('click', () => endChat(true));
 
 //
 // STEP 8: INITIALIZE THE APP
 //
 initializeStickerPanel();
 
-// Live count of people currently waiting in the lobby
 authReady.then(() => {
-    // Sweep leftovers now, then every ~5 minutes while the page is visible (random offset spreads the load)
-    cleanupStaleData();
-    setInterval(() => { if (document.visibilityState === 'visible') cleanupStaleData(); },
-                5 * 60 * 1000 + Math.floor(Math.random() * 60000));
+    setTimeout(sweepOrphans, 5000);
 
-    const el = document.getElementById('online-count');
-    if (!el) return;
-    database.ref('lobby').on('value', snap => {
-        const now = serverNow();
-        let n = 0;
-        snap.forEach(child => {
-            const d = child.val();
-            if (d && (!d.timestamp || now - d.timestamp < 90000)) n++;
-        });
-        el.textContent = n === 1 ? '1 PERSON WAITING' : n + ' PEOPLE WAITING';
-    }, () => { el.textContent = ''; });
+    // "Next": come back from a chat and start searching again with the same topics
+    const nextData = sessionStorage.getItem('bc_next');
+    if (nextData) {
+        sessionStorage.removeItem('bc_next');
+        try {
+            const topics = JSON.parse(nextData);
+            if (Array.isArray(topics) && topics.length) {
+                interestsList.querySelectorAll('.interest-btn').forEach(btn => {
+                    if (topics.includes(btn.innerText)) btn.classList.add('selected');
+                });
+                selectedInterests = topics.filter(t => QUEUE_NAMES.includes(t));
+                ageCheckbox.checked = true;
+                findChatBtn.disabled = false;
+                findChatBtn.click();
+            }
+        } catch (e) { /* ignore */ }
+    }
 });

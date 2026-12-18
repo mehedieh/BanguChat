@@ -5,9 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Bangu Chat</title>
     <meta name="theme-color" content="#f2f2f5">
-    <!-- Link to Google Fonts and Material Icons -->
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+    <meta name="description" content="Chat with strangers anonymously. Fast, text-only, no sign-up.">
+    <!-- Connect early to the font and database servers so the page loads faster -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/icon?family=Material+Icons&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -18,7 +22,6 @@
             <!-- Logo Image -->
             <h1 class="wordmark">BANGU<span>CHAT</span></h1>
             <p class="card-tagline">Chat with strangers anonymously</p>
-            <div id="online-count" class="online-count">&nbsp;</div>
 
             <h2 class="card-title">Pick your topics</h2>
             <p class="card-subtitle">Choose what you want to talk about and we'll find people who feel the same.</p>
@@ -49,12 +52,15 @@
     <div id="chat-container" class="hidden">
         <header class="chat-header">
             <div class="header-info">
-                <h3>Group Chat</h3>
+                <h3>Stranger Chat</h3>
                 <div id="user-presence" class="user-presence-container">
                     <!-- User presence indicators will be added here by JS -->
                 </div>
             </div>
             <div class="header-actions">
+            <button id="next-btn" class="icon-btn" aria-label="Next stranger" title="Next stranger">
+                <i class="material-icons">skip_next</i>
+            </button>
             <button id="report-btn" class="icon-btn" aria-label="Report chat" title="Report this chat">
                 <i class="material-icons">flag</i>
             </button>
@@ -87,10 +93,10 @@
     </div>
 
     <!-- Firebase Scripts -->
-    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
-    <script src="app.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+    <script defer src="app.js"></script>
 
 
 </body>
